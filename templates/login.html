@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>{{ 'Вход' if mode == 'login' else 'Регистрация' }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<div class="container" style="max-width:420px">
+    <h1>ИИ-помощник для планирования задач</h1>
+    <section class="card">
+        <h2>{{ 'Вход' if mode == 'login' else 'Регистрация' }}</h2>
+        {% if error %}
+            <div class="warning-box" style="margin-bottom:12px">{{ error }}</div>
+        {% endif %}
+        <form method="post">
+            <input type="hidden" name="mode" value="{{ mode }}">
+            <div class="row" style="flex-direction:column; align-items:stretch">
+                <label>Логин
+                    <input name="username" type="text" required autofocus style="width:100%; box-sizing:border-box">
+                </label>
+                <label>Пароль
+                    <input name="password" type="password" required style="width:100%; box-sizing:border-box">
+                </label>
+            </div>
+            <button type="submit">{{ 'Войти' if mode == 'login' else 'Зарегистрироваться' }}</button>
+        </form>
+        <div class="hint" style="margin-top:12px">
+            {% if mode == 'login' %}
+                Нет аккаунта? <a href="{{ url_for('login') }}?mode=register">Зарегистрироваться</a>
+            {% else %}
+                Уже есть аккаунт? <a href="{{ url_for('login') }}">Войти</a>
+            {% endif %}
+        </div>
+    </section>
+</div>
+</body>
+</html>
