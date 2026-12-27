@@ -76,8 +76,8 @@ def init_db():
             id SERIAL PRIMARY KEY,
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             days TEXT NOT NULL,
-            start TEXT NOT NULL,
-            end TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT NOT NULL,
             title TEXT NOT NULL
         )
     """)
@@ -86,8 +86,8 @@ def init_db():
             id SERIAL PRIMARY KEY,
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             date TEXT NOT NULL,
-            start TEXT NOT NULL,
-            end TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT NOT NULL,
             task_id INTEGER,
             title TEXT NOT NULL,
             importance INTEGER,
@@ -840,7 +840,7 @@ def get_busy():
     user_id = current_user_id()
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT id, days, start, end, title FROM busy_slots WHERE user_id = %s", (user_id,))
+    cur.execute("SELECT id, days, start_time, end_time, title FROM busy_slots WHERE user_id = %s", (user_id,))
     rows = cur.fetchall()
     cur.close()
     conn.close()
@@ -872,7 +872,7 @@ def add_busy():
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+        "INSERT INTO busy_slots (user_id, days, start_time, end_time, title) VALUES (%s, %s, %s, %s, %s) RETURNING id",
         (user_id, json.dumps([int(d) for d in days]), data["start"], data["end"], data.get("title") or "Занято")
     )
     slot_id = cur.fetchone()[0]
@@ -928,7 +928,7 @@ def parse_busy_and_add():
     for s in parsed:
         title = s.get("title") or "Занято"
         cur.execute(
-            "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            "INSERT INTO busy_slots (user_id, days, start_time, end_time, title) VALUES (%s, %s, %s, %s, %s) RETURNING id",
             (user_id, json.dumps(s["days"]), s["start"], s["end"], title)
         )
         added.append({
@@ -955,8 +955,8 @@ def get_schedule():
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "SELECT date, start, end, task_id, title, importance, importance_label "
-        "FROM schedule WHERE user_id = %s ORDER BY date, start",
+        "SELECT date, start_time, end_time, task_id, title, importance, importance_label "
+        "FROM schedule WHERE user_id = %s ORDER BY date, start_time",
         (user_id,)
     )
     rows = cur.fetchall()
@@ -965,12 +965,12 @@ def get_schedule():
 
     grouped = {}
     for r in rows:
-        date, start, end, task_id, title, imp, imp_label = r
+        date, start_time, end_time, task_id, title, imp, imp_label = r
         grouped.setdefault(date, []).append({
             "task_id": task_id,
             "title": title,
-            "start": start,
-            "end": end,
+            "start": start_time,
+            "end": end_time,
             "importance": imp,
             "importance_label": imp_label,
         })
@@ -991,7 +991,7 @@ def build_and_save_schedule():
     cur.execute("SELECT id, title, deadline, duration_hours, importance, continuous, parsed_by "
                 "FROM tasks WHERE user_id = %s AND done = 0", (user_id,))
     task_rows = cur.fetchall()
-    cur.execute("SELECT days, start, end, title FROM busy_slots WHERE user_id = %s", (user_id,))
+    cur.execute("SELECT days, start_time, end_time, title FROM busy_slots WHERE user_id = %s", (user_id,))
     busy_rows = cur.fetchall()
 
     tasks_list = []
@@ -1016,7 +1016,7 @@ def build_and_save_schedule():
     for day in result["schedule"]:
         for t in day["tasks"]:
             cur2.execute(
-                "INSERT INTO schedule (user_id, date, start, end, task_id, title, importance, importance_label) "
+                "INSERT INTO schedule (user_id, date, start_time, end_time, task_id, title, importance, importance_label) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 (user_id, day["date"], t["start"], t["end"], t["task_id"], t["title"],
                  t["importance"], t["importance_label"])
@@ -1058,7 +1058,7 @@ def add_to_schedule():
         conn.close()
         return jsonify({"schedule": [], "warnings": [], "added": 0})
 
-    cur.execute("SELECT days, start, end, title FROM busy_slots WHERE user_id = %s", (user_id,))
+    cur.execute("SELECT days, start_time, end_time, title FROM busy_slots WHERE user_id = %s", (user_id,))
     busy_rows = cur.fetchall()
     busy_list = []
     for r in busy_rows:
@@ -1068,7 +1068,7 @@ def add_to_schedule():
             days_val = []
         busy_list.append({"days": days_val, "start": r[1], "end": r[2], "title": r[3]})
 
-    cur.execute("SELECT date, start, end FROM schedule WHERE user_id = %s", (user_id,))
+    cur.execute("SELECT date, start_time, end_time FROM schedule WHERE user_id = %s", (user_id,))
     existing = [{"date": r[0], "start": r[1], "end": r[2]} for r in cur.fetchall()]
 
     result = build_schedule_random(new_tasks, busy_list, horizon_days=horizon, existing_schedule=existing)
@@ -1077,7 +1077,7 @@ def add_to_schedule():
     for day in result["schedule"]:
         for t in day["tasks"]:
             cur2.execute(
-                "INSERT INTO schedule (user_id, date, start, end, task_id, title, importance, importance_label) "
+                "INSERT INTO schedule (user_id, date, start_time, end_time, task_id, title, importance, importance_label) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 (user_id, day["date"], t["start"], t["end"], t["task_id"], t["title"],
                  t["importance"], t["importance_label"])
