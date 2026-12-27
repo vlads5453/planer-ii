@@ -67,7 +67,7 @@
         <h2>Расписание</h2>
         <div class="row">
             <label>Горизонт (дней): <input id="horizon" type="number" value="14" min="1" max="30"></label>
-            <button onclick="loadSchedule()">Построить расписание</button>
+            <button onclick="buildSchedule()">Пересчитать расписание</button>
         </div>
         <div id="schedule"></div>
     </section>
@@ -135,7 +135,10 @@ async function loadTasks() {
         return;
     }
 
-    const soon = tasks.filter(t => t.deadline_status && ["Сегодня", "Завтра", "Просрочено"].includes(t.deadline_status));
+    const active = tasks.filter(t => !t.done);
+    const done = tasks.filter(t => t.done);
+
+    const soon = active.filter(t => t.deadline_status && ["Сегодня", "Завтра", "Просрочено"].includes(t.deadline_status));
     if (soon.length > 0) {
         soonCard.style.display = 'block';
         soon.forEach(t => {
@@ -150,7 +153,7 @@ async function loadTasks() {
 
     const groups = {};
     const noDeadline = [];
-    tasks.forEach(t => {
+    active.forEach(t => {
         if (!t.deadline) noDeadline.push(t);
         else (groups[t.deadline] = groups[t.deadline] || []).push(t);
     });
@@ -160,7 +163,6 @@ async function loadTasks() {
         header.className = 'day-header';
         header.textContent = formatDateRu(date);
         container.appendChild(header);
-
         const ul = document.createElement('ul');
         groups[date].forEach(t => ul.appendChild(renderTaskItem(t)));
         container.appendChild(ul);
@@ -175,24 +177,43 @@ async function loadTasks() {
         noDeadline.forEach(t => ul.appendChild(renderTaskItem(t)));
         container.appendChild(ul);
     }
+
+    if (done.length > 0) {
+        const header = document.createElement('div');
+        header.className = 'day-header done';
+        header.textContent = 'Выполнено';
+        container.appendChild(header);
+        const ul = document.createElement('ul');
+        done.forEach(t => ul.appendChild(renderTaskItem(t)));
+        container.appendChild(ul);
+    }
 }
 
 function renderTaskItem(t) {
     const li = document.createElement('li');
-    li.className = 'task-item';
+    li.className = 'task-item' + (t.done ? ' done' : '');
     li.innerHTML =
+        `<input type="checkbox" class="done-check" ${t.done ? 'checked' : ''} onchange="toggleDone(${t.id}, this.checked)"> ` +
         `<span class="task-title">${t.title}</span> ` +
         importanceBadge(t.importance_label) +
         (t.continuous ? ' <span class="badge badge-cont">Непрерывная</span>' : '') +
-        (t.deadline_status ? ` <span class="deadline-warn">${t.deadline_status}</span>` : '') +
+        (!t.done && t.deadline_status ? ` <span class="deadline-warn">${t.deadline_status}</span>` : '') +
         ` <span class="task-meta">${t.duration_hours} ч · ${t.parsed_by === 'llm' ? 'LLM' : 'правила'}</span>` +
         ` <button class="btn-delete" onclick="deleteTask(${t.id})">✕</button>`;
     return li;
 }
 
+async function toggleDone(id, done) {
+    await fetch(`/api/tasks/${id}/done`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({done})
+    });
+    loadTasks();
+}
+
 async function deleteTask(id) {
     await fetch(`/api/tasks/${id}`, {method: 'DELETE'});
     loadTasks();
+    loadSchedule();
 }
 
 async function loadBusy() {
@@ -251,25 +272,25 @@ async function parseAndAddBusy() {
     }
 }
 
-async function loadSchedule() {
+async function buildSchedule() {
     const horizon = document.getElementById('horizon').value || 14;
-    const res = await fetch(`/api/schedule?horizon=${horizon}`);
+    await fetch('/api/schedule/build', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({horizon: parseInt(horizon)})
+    });
+    loadSchedule();
+}
+
+async function loadSchedule() {
+    const res = await fetch('/api/schedule');
     const data = await res.json();
     const div = document.getElementById('schedule');
     div.innerHTML = '';
 
-    if (data.warnings && data.warnings.length > 0) {
-        const warn = document.createElement('div');
-        warn.className = 'warning-box';
-        warn.innerHTML = '<strong>Не хватает времени:</strong><ul>' +
-            data.warnings.map(w => `<li>${w.message}</li>`).join('') + '</ul>';
-        div.appendChild(warn);
-    }
-
     if (!data.schedule || data.schedule.length === 0) {
         const p = document.createElement('p');
         p.className = 'hint';
-        p.textContent = 'Расписание пустое.';
+        p.textContent = 'Расписание пустое. Нажмите «Пересчитать расписание».';
         div.appendChild(p);
         return;
     }
@@ -294,6 +315,7 @@ async function loadSchedule() {
 
 loadTasks();
 loadBusy();
+loadSchedule();
 </script>
 </body>
 </html>
