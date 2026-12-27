@@ -1,23 +1,71 @@
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, render_template, request, jsonify, session
 from datetime import datetime, timedelta
 import re
 import os
 import json
+import uuid
+import sqlite3
 import requests
 from dotenv import load_dotenv
 
 load_dotenv()
 
 app = Flask(__name__)
+app.secret_key = os.getenv("SECRET_KEY", "change-me-in-prod-please")
 
-tasks = []
-busy_slots = []
-next_id = 1
-next_slot_id = 1
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "planner.db")
 
 AVAILABLE_WINDOW = {"start": "07:00", "end": "23:00"}
 
 _gigachat_token = {"value": None, "expires": None}
+
+
+# ============================================================
+# База данных (SQLite)
+# ============================================================
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            deadline TEXT,
+            duration_hours REAL NOT NULL,
+            importance INTEGER NOT NULL,
+            continuous INTEGER NOT NULL DEFAULT 0,
+            parsed_by TEXT DEFAULT 'rules'
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS busy_slots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            days TEXT NOT NULL,
+            start TEXT NOT NULL,
+            end TEXT NOT NULL,
+            title TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+def ensure_user():
+    if "user_id" not in session:
+        session["user_id"] = str(uuid.uuid4())
+    return session["user_id"]
 
 
 # ============================================================
@@ -35,8 +83,9 @@ TASK_PROMPT = """Ты — помощник, который извлекает п
 }}
 Сегодня {today}.
 deadline должен быть строго в формате YYYY-MM-DD без времени (например "2026-12-28").
-Если пользователь пишет "в понедельник", вычисли БЛИЖАЙШИЙ будущий понедельник относительно сегодня.
-Если пользователь пишет "в следующий понедельник" — это понедельник следующей недели (не сегодня, если сегодня понедельник).
+Если пользователь пишет "до выходных" — это ближайшая суббота.
+Если пользователь пишет "в понедельник" — вычисли БЛИЖАЙШИЙ будущий понедельник относительно сегодня.
+Если пользователь пишет "в следующий понедельник" — это понедельник следующей недели.
 importance: 1 — необязательно, 2 — низкий, 3 — средний, 4 — выше среднего, 5 — высокий.
 continuous = true, если задачу нельзя делить на части.
 Текст задачи: {text}
@@ -71,7 +120,7 @@ def _get_gigachat_token():
     scope = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
 
     if not auth_key:
-        raise RuntimeError("GIGACHAT_CLIENT_SECRET не задан в .env")
+        raise RuntimeError("GIGACHAT_CLIENT_SECRET не задан")
 
     resp = requests.post(
         "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
@@ -141,9 +190,8 @@ def parse_task_llm(text: str):
     try:
         deadline = data.get("deadline")
         if deadline:
-            # LLM может вернуть "2026-01-28T23:00:00" — берём только дату
             deadline = str(deadline)[:10]
-            datetime.fromisoformat(deadline)  # проверка формата YYYY-MM-DD
+            datetime.fromisoformat(deadline)
         else:
             deadline = None
         importance = max(1, min(5, int(data.get("importance") or 3)))
@@ -197,6 +245,12 @@ def parse_task_rules(text: str) -> dict:
         result["deadline"] = today.isoformat()
     elif "завтра" in text_lower:
         result["deadline"] = (today + timedelta(days=1)).isoformat()
+    elif "выходн" in text_lower:
+        # ближайшая суббота
+        days_ahead = (5 - today.weekday()) % 7
+        if days_ahead == 0:
+            days_ahead = 7
+        result["deadline"] = (today + timedelta(days=days_ahead)).isoformat()
     else:
         for name, wd in weekdays.items():
             if name in text_lower:
@@ -228,7 +282,7 @@ def parse_task_rules(text: str) -> dict:
     markers_re = "|".join(deadline_markers)
     title = re.sub(
         r"(к\s+(?:" + markers_re + r")|"
-        r"завтра|сегодня|\d+(?:[.,]\d+)?\s*(час|ч|минут|мин)\w*|"
+        r"до выходн\w*|завтра|сегодня|\d+(?:[.,]\d+)?\s*(час|ч|минут|мин)\w*|"
         r"срочно|очень важно|важно|критично|высокий приоритет|выше среднего|"
         r"низкий приоритет|не срочно|потом|не делить|целиком|непрерывн\w*)",
         "", text, flags=re.IGNORECASE,
@@ -445,24 +499,32 @@ def build_schedule(tasks_list: list, busy_list: list, horizon_days: int = 14):
 
 @app.route("/")
 def index():
+    ensure_user()
     return render_template("index.html")
 
 
 @app.route("/api/tasks", methods=["GET"])
 def get_tasks():
+    user_id = ensure_user()
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE user_id = ? ORDER BY deadline IS NULL, deadline, importance DESC",
+        (user_id,)
+    ).fetchall()
+    conn.close()
     result = []
-    for t in tasks:
-        item = dict(t)
-        item["importance_label"] = importance_label(t["importance"])
-        item["deadline_status"] = deadline_status(t)
+    for r in rows:
+        item = dict(r)
+        item["continuous"] = bool(item["continuous"])
+        item["importance_label"] = importance_label(item["importance"])
+        item["deadline_status"] = deadline_status(item)
         result.append(item)
-    result.sort(key=lambda t: (t.get("deadline") or "9999-12-31", -t["importance"]))
     return jsonify(result)
 
 
 @app.route("/api/tasks", methods=["POST"])
 def add_task():
-    global next_id
+    user_id = ensure_user()
     data = request.get_json()
     text = data.get("text", "").strip()
     if not text:
@@ -483,58 +545,94 @@ def add_task():
         duration = float(duration_raw)
 
     deadline = data.get("deadline") or parsed["deadline"]
+    continuous = bool(data.get("continuous", parsed.get("continuous", False)))
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO tasks (user_id, title, deadline, duration_hours, importance, continuous, parsed_by) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (user_id, parsed["title"], deadline, duration, importance, int(continuous), parsed.get("source", "rules"))
+    )
+    conn.commit()
+    task_id = cur.lastrowid
+    conn.close()
 
     task = {
-        "id": next_id,
+        "id": task_id,
         "title": parsed["title"],
         "deadline": deadline,
         "duration_hours": duration,
         "importance": importance,
-        "continuous": bool(data.get("continuous", parsed.get("continuous", False))),
+        "continuous": continuous,
         "parsed_by": parsed.get("source", "rules"),
+        "importance_label": importance_label(importance),
+        "deadline_status": deadline_status({"deadline": deadline}),
     }
-    next_id += 1
-    tasks.append(task)
-    task["importance_label"] = importance_label(task["importance"])
-    task["deadline_status"] = deadline_status(task)
     return jsonify(task), 201
 
 
 @app.route("/api/tasks/<int:task_id>", methods=["DELETE"])
 def delete_task(task_id):
-    global tasks
-    tasks = [t for t in tasks if t["id"] != task_id]
+    user_id = ensure_user()
+    conn = get_db()
+    conn.execute("DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id))
+    conn.commit()
+    conn.close()
     return jsonify({"ok": True})
 
 
 @app.route("/api/busy", methods=["GET"])
 def get_busy():
-    return jsonify(busy_slots)
+    user_id = ensure_user()
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM busy_slots WHERE user_id = ?", (user_id,)).fetchall()
+    conn.close()
+    result = []
+    for r in rows:
+        item = dict(r)
+        try:
+            item["days"] = json.loads(item["days"])
+        except Exception:
+            item["days"] = []
+        result.append(item)
+    return jsonify(result)
 
 
 @app.route("/api/busy", methods=["POST"])
 def add_busy():
-    global next_slot_id
+    user_id = ensure_user()
     data = request.get_json()
     days = data.get("days") or []
     if not days or not data.get("start") or not data.get("end"):
         return jsonify({"error": "Заполните дни, начало и конец"}), 400
     slot = {
-        "id": next_slot_id,
+        "user_id": user_id,
         "days": [int(d) for d in days],
         "start": data["start"],
         "end": data["end"],
         "title": data.get("title") or "Занято",
     }
-    next_slot_id += 1
-    busy_slots.append(slot)
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (?, ?, ?, ?, ?)",
+        (user_id, json.dumps(slot["days"]), slot["start"], slot["end"], slot["title"])
+    )
+    conn.commit()
+    slot_id = cur.lastrowid
+    conn.close()
+    slot["id"] = slot_id
     return jsonify(slot), 201
 
 
 @app.route("/api/busy/<int:slot_id>", methods=["DELETE"])
 def delete_busy(slot_id):
-    global busy_slots
-    busy_slots = [s for s in busy_slots if s["id"] != slot_id]
+    user_id = ensure_user()
+    conn = get_db()
+    conn.execute("DELETE FROM busy_slots WHERE id = ? AND user_id = ?", (slot_id, user_id))
+    conn.commit()
+    conn.close()
     return jsonify({"ok": True})
 
 
@@ -551,30 +649,58 @@ def parse_busy():
 
 @app.route("/api/busy/parse_add", methods=["POST"])
 def parse_busy_and_add():
-    global next_slot_id
+    user_id = ensure_user()
     text = (request.get_json() or {}).get("text", "").strip()
     if not text:
         return jsonify({"error": "Пустой текст"}), 400
     parsed = parse_busy_llm(text) or parse_busy_rules(text)
     added = []
+    conn = get_db()
+    cur = conn.cursor()
     for s in parsed:
-        slot = {
-            "id": next_slot_id,
+        title = s.get("title") or "Занято"
+        cur.execute(
+            "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (?, ?, ?, ?, ?)",
+            (user_id, json.dumps(s["days"]), s["start"], s["end"], title)
+        )
+        added.append({
+            "id": cur.lastrowid,
             "days": s["days"],
             "start": s["start"],
             "end": s["end"],
-            "title": s.get("title") or "Занято",
-        }
-        next_slot_id += 1
-        busy_slots.append(slot)
-        added.append(slot)
+            "title": title,
+        })
+    conn.commit()
+    conn.close()
     return jsonify(added), 201
 
 
 @app.route("/api/schedule", methods=["GET"])
 def get_schedule():
+    user_id = ensure_user()
     horizon = int(request.args.get("horizon", 14))
-    return jsonify(build_schedule(tasks, busy_slots, horizon_days=horizon))
+
+    conn = get_db()
+    task_rows = conn.execute("SELECT * FROM tasks WHERE user_id = ?", (user_id,)).fetchall()
+    busy_rows = conn.execute("SELECT * FROM busy_slots WHERE user_id = ?", (user_id,)).fetchall()
+    conn.close()
+
+    tasks_list = []
+    for r in task_rows:
+        item = dict(r)
+        item["continuous"] = bool(item["continuous"])
+        tasks_list.append(item)
+
+    busy_list = []
+    for r in busy_rows:
+        item = dict(r)
+        try:
+            item["days"] = json.loads(item["days"])
+        except Exception:
+            item["days"] = []
+        busy_list.append(item)
+
+    return jsonify(build_schedule(tasks_list, busy_list, horizon_days=horizon))
 
 
 if __name__ == "__main__":
