@@ -7,7 +7,12 @@
 </head>
 <body>
 <div class="container">
-    <h1>ИИ-помощник для планирования задач</h1>
+    <div style="display:flex; justify-content:space-between; align-items:center">
+        <h1 style="flex:1">ИИ-помощник для планирования задач</h1>
+        <div style="text-align:right; font-size:14px; color:#475569">
+            {{ username }} · <a href="{{ url_for('logout') }}">Выйти</a>
+        </div>
+    </div>
 
     <section class="card">
         <h2>Добавить задачу</h2>
