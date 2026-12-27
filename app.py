@@ -95,10 +95,19 @@ TASK_PROMPT = """Ты — помощник, который извлекает п
   "importance": целое 1..5,
   "continuous": true/false
 }}
-Сегодня {today}.
+Сегодня {today} ({weekday}).
+ВАЖНО: вот даты ближайших дней недели:
+- ближайший понедельник: {next_mon}
+- ближайший вторник: {next_tue}
+- ближайшая среда: {next_wed}
+- ближайший четверг: {next_thu}
+- ближайшая пятница: {next_fri}
+- ближайшая суббота: {next_sat}
+- ближайшее воскресенье: {next_sun}
 deadline должен быть строго в формате YYYY-MM-DD без времени (например "2026-12-28").
-Если пользователь пишет "до выходных" — это ближайшая суббота.
-Если пользователь пишет "в понедельник" — вычисли БЛИЖАЙШИЙ будущий понедельник относительно сегодня.
+Если пользователь пишет "до четверга" — это ближайший четверг ({next_thu}).
+Если пользователь пишет "в четверг" — это ближайший четверг ({next_thu}).
+Если пользователь пишет "до выходных" — это ближайшая суббота ({next_sat}).
 Если пользователь пишет "в следующий понедельник" — это понедельник следующей недели.
 importance: 1 — необязательно, 2 — низкий, 3 — средний, 4 — выше среднего, 5 — высокий.
 continuous = true, если задачу нельзя делить на части.
@@ -197,7 +206,28 @@ def _llm_json(prompt: str):
 # ============================================================
 
 def parse_task_llm(text: str):
-    prompt = TASK_PROMPT.format(today=datetime.now().date().isoformat(), text=text)
+    today = datetime.now().date()
+
+    def next_weekday(target):
+        days_ahead = (target - today.weekday()) % 7
+        if days_ahead == 0:
+            days_ahead = 7
+        return (today + timedelta(days=days_ahead)).isoformat()
+
+    weekday_names = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+
+    prompt = TASK_PROMPT.format(
+        today=today.isoformat(),
+        weekday=weekday_names[today.weekday()],
+        next_mon=next_weekday(0),
+        next_tue=next_weekday(1),
+        next_wed=next_weekday(2),
+        next_thu=next_weekday(3),
+        next_fri=next_weekday(4),
+        next_sat=next_weekday(5),
+        next_sun=next_weekday(6),
+        text=text,
+    )
     data = _llm_json(prompt)
     if not isinstance(data, dict):
         return None
@@ -605,10 +635,7 @@ def toggle_done(task_id):
     done = 1 if data.get("done") else 0
     conn = get_db()
     cur = conn.cursor()
-    cur.execute(
-        "UPDATE tasks SET done = ? WHERE id = ? AND user_id = ?",
-        (done, task_id, user_id)
-    )
+    cur.execute("UPDATE tasks SET done = ? WHERE id = ? AND user_id = ?", (done, task_id, user_id))
     if done:
         cur.execute("DELETE FROM schedule WHERE task_id = ? AND user_id = ?", (task_id, user_id))
     conn.commit()
@@ -708,11 +735,8 @@ def parse_busy_and_add():
     return jsonify(added), 201
 
 
-# ---------- Расписание (сохраняемое) ----------
-
 @app.route("/api/schedule", methods=["GET"])
 def get_schedule():
-    """Возвращает сохранённое расписание (не пересчитывает)."""
     user_id = ensure_user()
     conn = get_db()
     rows = conn.execute(
@@ -739,7 +763,6 @@ def get_schedule():
 
 @app.route("/api/schedule/build", methods=["POST"])
 def build_and_save_schedule():
-    """Пересчитывает расписание и сохраняет в БД."""
     user_id = ensure_user()
     data = request.get_json() or {}
     horizon = int(data.get("horizon") or 14)
@@ -768,7 +791,6 @@ def build_and_save_schedule():
 
     result = build_schedule(tasks_list, busy_list, horizon_days=horizon)
 
-    # Сохраняем новое расписание
     conn.execute("DELETE FROM schedule WHERE user_id = ?", (user_id,))
     cur = conn.cursor()
     for day in result["schedule"]:
