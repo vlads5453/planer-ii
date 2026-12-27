@@ -67,7 +67,8 @@
         <h2>Расписание</h2>
         <div class="row">
             <label>Горизонт (дней): <input id="horizon" type="number" value="14" min="1" max="30"></label>
-            <button onclick="buildSchedule()">Пересчитать расписание</button>
+            <button onclick="addSchedule()">Добавить в расписание</button>
+            <button onclick="confirmRebuild()">Пересчитать расписание</button>
         </div>
         <div id="schedule"></div>
     </section>
@@ -272,7 +273,26 @@ async function parseAndAddBusy() {
     }
 }
 
-async function buildSchedule() {
+async function addSchedule() {
+    const horizon = document.getElementById('horizon').value || 14;
+    const res = await fetch('/api/schedule/add', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({horizon: parseInt(horizon)})
+    });
+    const data = await res.json();
+    if (data.added === 0) {
+        alert('Новых задач для расписания нет — все уже распределены.');
+    }
+    loadSchedule();
+}
+
+function confirmRebuild() {
+    const ok = confirm('Точно пересчитать расписание? Текущее расписание будет удалено безвозвратно.');
+    if (!ok) return;
+    rebuildSchedule();
+}
+
+async function rebuildSchedule() {
     const horizon = document.getElementById('horizon').value || 14;
     await fetch('/api/schedule/build', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -290,7 +310,7 @@ async function loadSchedule() {
     if (!data.schedule || data.schedule.length === 0) {
         const p = document.createElement('p');
         p.className = 'hint';
-        p.textContent = 'Расписание пустое. Нажмите «Пересчитать расписание».';
+        p.textContent = 'Расписание пустое. Нажмите «Добавить в расписание» или «Пересчитать расписание».';
         div.appendChild(p);
         return;
     }
