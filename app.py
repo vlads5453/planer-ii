@@ -42,7 +42,8 @@ def init_db():
             duration_hours REAL NOT NULL,
             importance INTEGER NOT NULL,
             continuous INTEGER NOT NULL DEFAULT 0,
-            parsed_by TEXT DEFAULT 'rules'
+            parsed_by TEXT DEFAULT 'rules',
+            done INTEGER NOT NULL DEFAULT 0
         )
     """)
     cur.execute("""
@@ -53,6 +54,19 @@ def init_db():
             start TEXT NOT NULL,
             end TEXT NOT NULL,
             title TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS schedule (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            date TEXT NOT NULL,
+            start TEXT NOT NULL,
+            end TEXT NOT NULL,
+            task_id INTEGER,
+            title TEXT NOT NULL,
+            importance INTEGER,
+            importance_label TEXT
         )
     """)
     conn.commit()
@@ -246,7 +260,6 @@ def parse_task_rules(text: str) -> dict:
     elif "завтра" in text_lower:
         result["deadline"] = (today + timedelta(days=1)).isoformat()
     elif "выходн" in text_lower:
-        # ближайшая суббота
         days_ahead = (5 - today.weekday()) % 7
         if days_ahead == 0:
             days_ahead = 7
@@ -296,7 +309,7 @@ def parse_task(text: str) -> dict:
 
 
 # ============================================================
-# Парсер занятости (LLM → правила)
+# Парсер занятости
 # ============================================================
 
 def parse_busy_llm(text: str):
@@ -450,7 +463,7 @@ def build_schedule(tasks_list: list, busy_list: list, horizon_days: int = 14):
                         start = win[0]
                         end = start + remaining_min
                         day_info["tasks"].append({
-                            "id": task["id"], "title": task["title"],
+                            "task_id": task["id"], "title": task["title"],
                             "start": min_to_hhmm(start), "end": min_to_hhmm(end),
                             "importance": task["importance"],
                             "importance_label": importance_label(task["importance"]),
@@ -462,7 +475,7 @@ def build_schedule(tasks_list: list, busy_list: list, horizon_days: int = 14):
                     start = win[0]
                     end = start + take
                     day_info["tasks"].append({
-                        "id": task["id"], "title": task["title"],
+                        "task_id": task["id"], "title": task["title"],
                         "start": min_to_hhmm(start), "end": min_to_hhmm(end),
                         "importance": task["importance"],
                         "importance_label": importance_label(task["importance"]),
@@ -508,7 +521,7 @@ def get_tasks():
     user_id = ensure_user()
     conn = get_db()
     rows = conn.execute(
-        "SELECT * FROM tasks WHERE user_id = ? ORDER BY deadline IS NULL, deadline, importance DESC",
+        "SELECT * FROM tasks WHERE user_id = ? ORDER BY done ASC, deadline IS NULL, deadline, importance DESC",
         (user_id,)
     ).fetchall()
     conn.close()
@@ -516,6 +529,7 @@ def get_tasks():
     for r in rows:
         item = dict(r)
         item["continuous"] = bool(item["continuous"])
+        item["done"] = bool(item["done"])
         item["importance_label"] = importance_label(item["importance"])
         item["deadline_status"] = deadline_status(item)
         result.append(item)
@@ -565,6 +579,7 @@ def add_task():
         "duration_hours": duration,
         "importance": importance,
         "continuous": continuous,
+        "done": False,
         "parsed_by": parsed.get("source", "rules"),
         "importance_label": importance_label(importance),
         "deadline_status": deadline_status({"deadline": deadline}),
@@ -577,6 +592,25 @@ def delete_task(task_id):
     user_id = ensure_user()
     conn = get_db()
     conn.execute("DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id))
+    conn.execute("DELETE FROM schedule WHERE task_id = ? AND user_id = ?", (task_id, user_id))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/tasks/<int:task_id>/done", methods=["POST"])
+def toggle_done(task_id):
+    user_id = ensure_user()
+    data = request.get_json() or {}
+    done = 1 if data.get("done") else 0
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE tasks SET done = ? WHERE id = ? AND user_id = ?",
+        (done, task_id, user_id)
+    )
+    if done:
+        cur.execute("DELETE FROM schedule WHERE task_id = ? AND user_id = ?", (task_id, user_id))
     conn.commit()
     conn.close()
     return jsonify({"ok": True})
@@ -606,23 +640,22 @@ def add_busy():
     days = data.get("days") or []
     if not days or not data.get("start") or not data.get("end"):
         return jsonify({"error": "Заполните дни, начало и конец"}), 400
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (?, ?, ?, ?, ?)",
+        (user_id, json.dumps([int(d) for d in days]), data["start"], data["end"], data.get("title") or "Занято")
+    )
+    conn.commit()
+    slot_id = cur.lastrowid
+    conn.close()
     slot = {
-        "user_id": user_id,
+        "id": slot_id,
         "days": [int(d) for d in days],
         "start": data["start"],
         "end": data["end"],
         "title": data.get("title") or "Занято",
     }
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (?, ?, ?, ?, ?)",
-        (user_id, json.dumps(slot["days"]), slot["start"], slot["end"], slot["title"])
-    )
-    conn.commit()
-    slot_id = cur.lastrowid
-    conn.close()
-    slot["id"] = slot_id
     return jsonify(slot), 201
 
 
@@ -675,15 +708,48 @@ def parse_busy_and_add():
     return jsonify(added), 201
 
 
+# ---------- Расписание (сохраняемое) ----------
+
 @app.route("/api/schedule", methods=["GET"])
 def get_schedule():
+    """Возвращает сохранённое расписание (не пересчитывает)."""
     user_id = ensure_user()
-    horizon = int(request.args.get("horizon", 14))
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT * FROM schedule WHERE user_id = ? ORDER BY date, start",
+        (user_id,)
+    ).fetchall()
+    conn.close()
+
+    grouped = {}
+    for r in rows:
+        item = dict(r)
+        grouped.setdefault(item["date"], []).append({
+            "task_id": item["task_id"],
+            "title": item["title"],
+            "start": item["start"],
+            "end": item["end"],
+            "importance": item["importance"],
+            "importance_label": item["importance_label"],
+        })
+
+    schedule = [{"date": d, "tasks": grouped[d]} for d in sorted(grouped)]
+    return jsonify({"schedule": schedule, "warnings": []})
+
+
+@app.route("/api/schedule/build", methods=["POST"])
+def build_and_save_schedule():
+    """Пересчитывает расписание и сохраняет в БД."""
+    user_id = ensure_user()
+    data = request.get_json() or {}
+    horizon = int(data.get("horizon") or 14)
 
     conn = get_db()
-    task_rows = conn.execute("SELECT * FROM tasks WHERE user_id = ?", (user_id,)).fetchall()
+    task_rows = conn.execute(
+        "SELECT * FROM tasks WHERE user_id = ? AND done = 0",
+        (user_id,)
+    ).fetchall()
     busy_rows = conn.execute("SELECT * FROM busy_slots WHERE user_id = ?", (user_id,)).fetchall()
-    conn.close()
 
     tasks_list = []
     for r in task_rows:
@@ -700,7 +766,23 @@ def get_schedule():
             item["days"] = []
         busy_list.append(item)
 
-    return jsonify(build_schedule(tasks_list, busy_list, horizon_days=horizon))
+    result = build_schedule(tasks_list, busy_list, horizon_days=horizon)
+
+    # Сохраняем новое расписание
+    conn.execute("DELETE FROM schedule WHERE user_id = ?", (user_id,))
+    cur = conn.cursor()
+    for day in result["schedule"]:
+        for t in day["tasks"]:
+            cur.execute(
+                "INSERT INTO schedule (user_id, date, start, end, task_id, title, importance, importance_label) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id, day["date"], t["start"], t["end"], t["task_id"], t["title"],
+                 t["importance"], t["importance_label"])
+            )
+    conn.commit()
+    conn.close()
+
+    return jsonify(result)
 
 
 if __name__ == "__main__":
