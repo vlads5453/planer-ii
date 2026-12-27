@@ -1,19 +1,23 @@
-import os
-os.environ["TZ"] = "Europe/Moscow"
-import time
-time.tzset()
-
 from flask import Flask, render_template, request, jsonify, session
 from datetime import datetime, timedelta
 import re
 import os
 import json
 import uuid
+import random
 import sqlite3
 import requests
+import time
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# --- Часовой пояс (для Render/UTC → МСК) ---
+os.environ["TZ"] = "Europe/Moscow"
+try:
+    time.tzset()
+except AttributeError:
+    pass  # на Windows tzset нет
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY", "change-me-in-prod-please")
@@ -26,7 +30,7 @@ _gigachat_token = {"value": None, "expires": None}
 
 
 # ============================================================
-# База данных (SQLite)
+# База данных
 # ============================================================
 
 def get_db():
@@ -207,7 +211,7 @@ def _llm_json(prompt: str):
 
 
 # ============================================================
-# Парсер задачи (LLM → правила)
+# Парсер задачи
 # ============================================================
 
 def parse_task_llm(text: str):
@@ -415,7 +419,7 @@ def compute_priority(task: dict) -> float:
 
 
 # ============================================================
-# Свободные окна и расписание
+# Свободные окна и расписание (рандомное)
 # ============================================================
 
 def hhmm_to_min(s: str) -> int:
@@ -452,16 +456,52 @@ def free_windows_for_date(date_obj, busy_list: list, window=AVAILABLE_WINDOW):
     return [(a, b) for a, b in free if b - a > 0]
 
 
-def build_schedule(tasks_list: list, busy_list: list, horizon_days: int = 14):
-    sorted_tasks = sorted(tasks_list, key=compute_priority, reverse=True)
+def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int = 14,
+                          existing_schedule: list = None):
+    """
+    Рандомно раскладывает задачи по свободным окнам.
+    existing_schedule: список занятых слотов [{"date": "YYYY-MM-DD", "start": "HH:MM", "end": "HH:MM"}]
+    (используется при «добавить в расписание»).
+    """
+    if existing_schedule is None:
+        existing_schedule = []
+
     now = datetime.now()
     today = now.date()
     now_minutes = now.hour * 60 + now.minute + 10
 
+    # Занятые слоты из existing_schedule
+    occupied = {}
+    for slot in existing_schedule:
+        d = datetime.fromisoformat(slot["date"]).date()
+        occupied.setdefault(d, []).append((hhmm_to_min(slot["start"]), hhmm_to_min(slot["end"])))
+
+    # Задачи: сначала более приоритетные (но раскладываем рандомно среди окон)
+    sorted_tasks = sorted(tasks_list, key=compute_priority, reverse=True)
+
+    # Готовим доступные окна по дням
     windows_by_date = {}
     for offset in range(horizon_days):
         d = today + timedelta(days=offset)
         wins = free_windows_for_date(d, busy_list)
+        # вычитаем уже занятое (existing_schedule)
+        if d in occupied:
+            occ = sorted(occupied[d])
+            new_wins = []
+            for a, b in wins:
+                cur = a
+                for o_start, o_end in occ:
+                    if o_end <= cur:
+                        continue
+                    if o_start >= b:
+                        break
+                    if o_start > cur:
+                        new_wins.append((cur, min(o_start, b)))
+                    cur = max(cur, o_end)
+                if cur < b:
+                    new_wins.append((cur, b))
+            wins = new_wins
+        # для сегодняшнего дня обрезаем прошедшее
         if d == today:
             new_wins = []
             for a, b in wins:
@@ -471,7 +511,10 @@ def build_schedule(tasks_list: list, busy_list: list, horizon_days: int = 14):
             wins = new_wins
         windows_by_date[d] = wins
 
-    schedule_days = {d: {"tasks": [], "remaining": [list(w) for w in windows_by_date[d]]} for d in windows_by_date}
+    schedule_days = {d: {"tasks": []} for d in windows_by_date}
+    # копии окон как изменяемые списки
+    remaining_by_date = {d: [list(w) for w in windows_by_date[d]] for d in windows_by_date}
+
     warnings = []
 
     for task in sorted_tasks:
@@ -484,42 +527,23 @@ def build_schedule(tasks_list: list, busy_list: list, horizon_days: int = 14):
         if deadline < today:
             deadline = today
 
-        date = today
-        while remaining_min > 0 and date <= deadline and date in schedule_days:
-            day_info = schedule_days[date]
-            for win in day_info["remaining"]:
-                if remaining_min <= 0:
-                    break
-                free_len = win[1] - win[0]
+        # Собираем все возможные окна (день, индекс_окна) до дедлайна
+        candidate_windows = []
+        for d in range(horizon_days):
+            date = today + timedelta(days=d)
+            if date > deadline:
+                break
+            for idx, w in enumerate(remaining_by_date.get(date, [])):
+                free_len = w[1] - w[0]
                 if free_len <= 0:
                     continue
                 if task.get("continuous"):
                     if free_len >= remaining_min:
-                        start = win[0]
-                        end = start + remaining_min
-                        day_info["tasks"].append({
-                            "task_id": task["id"], "title": task["title"],
-                            "start": min_to_hhmm(start), "end": min_to_hhmm(end),
-                            "importance": task["importance"],
-                            "importance_label": importance_label(task["importance"]),
-                        })
-                        win[0] = end
-                        remaining_min = 0
+                        candidate_windows.append((date, idx))
                 else:
-                    take = min(free_len, remaining_min)
-                    start = win[0]
-                    end = start + take
-                    day_info["tasks"].append({
-                        "task_id": task["id"], "title": task["title"],
-                        "start": min_to_hhmm(start), "end": min_to_hhmm(end),
-                        "importance": task["importance"],
-                        "importance_label": importance_label(task["importance"]),
-                    })
-                    win[0] = end
-                    remaining_min -= take
-            date += timedelta(days=1)
+                    candidate_windows.append((date, idx))
 
-        if remaining_min > 0:
+        if not candidate_windows:
             warnings.append({
                 "title": task["title"],
                 "left_minutes": remaining_min,
@@ -530,6 +554,86 @@ def build_schedule(tasks_list: list, busy_list: list, horizon_days: int = 14):
                     + (" (задача непрерывная — нельзя разбивать)" if task.get("continuous") else "")
                 ),
             })
+            continue
+
+        if task.get("continuous"):
+            # ставим целиком в случайное подходящее окно
+            random.shuffle(candidate_windows)
+            placed = False
+            for date, idx in candidate_windows:
+                w = remaining_by_date[date][idx]
+                free_len = w[1] - w[0]
+                if free_len >= remaining_min:
+                    # случайное смещение внутри окна
+                    max_offset = free_len - remaining_min
+                    offset = random.randint(0, max_offset) if max_offset > 0 else 0
+                    start = w[0] + offset
+                    end = start + remaining_min
+                    schedule_days[date]["tasks"].append({
+                        "task_id": task["id"], "title": task["title"],
+                        "start": min_to_hhmm(start), "end": min_to_hhmm(end),
+                        "importance": task["importance"],
+                        "importance_label": importance_label(task["importance"]),
+                    })
+                    # обновляем окно: вычитаем занятый интервал
+                    w[0] = w[0]  # left part
+                    # перестраиваем окно (простое удаление использованного интервала)
+                    new_w = []
+                    if start > w[0]:
+                        new_w.append((w[0], start))
+                    if end < w[1]:
+                        new_w.append((end, w[1]))
+                    remaining_by_date[date].pop(idx)
+                    for nw in reversed(new_w):
+                        remaining_by_date[date].insert(idx, list(nw))
+                    placed = True
+                    break
+            if not placed:
+                warnings.append({
+                    "title": task["title"], "left_minutes": remaining_min,
+                    "deadline": task.get("deadline"), "continuous": True,
+                    "message": f"«{task['title']}» не помещается до дедлайна (непрерывная)",
+                })
+        else:
+            # делим по случайным окнам
+            random.shuffle(candidate_windows)
+            # проходим по окнам, пока не разместим всю задачу
+            for date, idx in candidate_windows:
+                if remaining_min <= 0:
+                    break
+                if idx >= len(remaining_by_date[date]):
+                    continue
+                w = remaining_by_date[date][idx]
+                free_len = w[1] - w[0]
+                if free_len <= 0:
+                    continue
+                take = min(free_len, remaining_min)
+                max_offset = free_len - take
+                offset = random.randint(0, max_offset) if max_offset > 0 else 0
+                start = w[0] + offset
+                end = start + take
+                schedule_days[date]["tasks"].append({
+                    "task_id": task["id"], "title": task["title"],
+                    "start": min_to_hhmm(start), "end": min_to_hhmm(end),
+                    "importance": task["importance"],
+                    "importance_label": importance_label(task["importance"]),
+                })
+                remaining_min -= take
+                # обновляем окно
+                new_w = []
+                if start > w[0]:
+                    new_w.append((w[0], start))
+                if end < w[1]:
+                    new_w.append((end, w[1]))
+                remaining_by_date[date].pop(idx)
+                for nw in reversed(new_w):
+                    remaining_by_date[date].insert(idx, list(nw))
+            if remaining_min > 0:
+                warnings.append({
+                    "title": task["title"], "left_minutes": remaining_min,
+                    "deadline": task.get("deadline"), "continuous": False,
+                    "message": f"«{task['title']}» не помещается до дедлайна",
+                })
 
     schedule = []
     for d in sorted(schedule_days):
@@ -740,6 +844,10 @@ def parse_busy_and_add():
     return jsonify(added), 201
 
 
+# ============================================================
+# Расписание
+# ============================================================
+
 @app.route("/api/schedule", methods=["GET"])
 def get_schedule():
     user_id = ensure_user()
@@ -768,23 +876,18 @@ def get_schedule():
 
 @app.route("/api/schedule/build", methods=["POST"])
 def build_and_save_schedule():
+    """Полный пересчёт (удаляет старое расписание, строит заново рандомно)."""
     user_id = ensure_user()
     data = request.get_json() or {}
     horizon = int(data.get("horizon") or 14)
 
     conn = get_db()
-    task_rows = conn.execute(
-        "SELECT * FROM tasks WHERE user_id = ? AND done = 0",
-        (user_id,)
-    ).fetchall()
+    task_rows = conn.execute("SELECT * FROM tasks WHERE user_id = ? AND done = 0", (user_id,)).fetchall()
     busy_rows = conn.execute("SELECT * FROM busy_slots WHERE user_id = ?", (user_id,)).fetchall()
 
-    tasks_list = []
-    for r in task_rows:
-        item = dict(r)
-        item["continuous"] = bool(item["continuous"])
-        tasks_list.append(item)
-
+    tasks_list = [dict(r) for r in task_rows]
+    for t in tasks_list:
+        t["continuous"] = bool(t["continuous"])
     busy_list = []
     for r in busy_rows:
         item = dict(r)
@@ -794,7 +897,7 @@ def build_and_save_schedule():
             item["days"] = []
         busy_list.append(item)
 
-    result = build_schedule(tasks_list, busy_list, horizon_days=horizon)
+    result = build_schedule_random(tasks_list, busy_list, horizon_days=horizon)
 
     conn.execute("DELETE FROM schedule WHERE user_id = ?", (user_id,))
     cur = conn.cursor()
@@ -808,8 +911,62 @@ def build_and_save_schedule():
             )
     conn.commit()
     conn.close()
-
     return jsonify(result)
+
+
+@app.route("/api/schedule/add", methods=["POST"])
+def add_to_schedule():
+    """Добавляет в расписание только новые задачи (которых в расписании ещё нет)."""
+    user_id = ensure_user()
+    data = request.get_json() or {}
+    horizon = int(data.get("horizon") or 14)
+
+    conn = get_db()
+    # все активные задачи
+    all_tasks = conn.execute("SELECT * FROM tasks WHERE user_id = ? AND done = 0", (user_id,)).fetchall()
+    # задачи, уже присутствующие в расписании
+    scheduled_ids = {r[0] for r in conn.execute("SELECT DISTINCT task_id FROM schedule WHERE user_id = ?", (user_id,)).fetchall()}
+
+    new_tasks = []
+    for r in all_tasks:
+        item = dict(r)
+        item["continuous"] = bool(item["continuous"])
+        if item["id"] not in scheduled_ids:
+            new_tasks.append(item)
+
+    if not new_tasks:
+        conn.close()
+        return jsonify({"schedule": [], "warnings": [], "added": 0})
+
+    busy_rows = conn.execute("SELECT * FROM busy_slots WHERE user_id = ?", (user_id,)).fetchall()
+    busy_list = []
+    for r in busy_rows:
+        item = dict(r)
+        try:
+            item["days"] = json.loads(item["days"])
+        except Exception:
+            item["days"] = []
+        busy_list.append(item)
+
+    # существующее расписание → как occupied
+    existing = []
+    for r in conn.execute("SELECT * FROM schedule WHERE user_id = ?", (user_id,)).fetchall():
+        existing.append({"date": r["date"], "start": r["start"], "end": r["end"]})
+
+    result = build_schedule_random(new_tasks, busy_list, horizon_days=horizon, existing_schedule=existing)
+
+    cur = conn.cursor()
+    for day in result["schedule"]:
+        for t in day["tasks"]:
+            cur.execute(
+                "INSERT INTO schedule (user_id, date, start, end, task_id, title, importance, importance_label) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id, day["date"], t["start"], t["end"], t["task_id"], t["title"],
+                 t["importance"], t["importance_label"])
+            )
+    conn.commit()
+    conn.close()
+    return jsonify({"schedule": result["schedule"], "warnings": result["warnings"], "added": len(new_tasks)})
 
 
 if __name__ == "__main__":
