@@ -1,12 +1,12 @@
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from datetime import datetime, timedelta
 from werkzeug.security import generate_password_hash, check_password_hash
+from urllib.parse import urlparse
+import pg8000.dbapi
 import re
 import os
 import json
 import random
-import psycopg2
-from psycopg2.extras import RealDictCursor
 import requests
 import time
 from dotenv import load_dotenv
@@ -29,14 +29,21 @@ _gigachat_token = {"value": None, "expires": None}
 
 
 # ============================================================
-# База данных (Postgres)
+# База данных (Postgres через pg8000)
 # ============================================================
 
 def get_db():
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         raise RuntimeError("DATABASE_URL не задан")
-    conn = psycopg2.connect(database_url)
+    parsed = urlparse(database_url)
+    conn = pg8000.dbapi.connect(
+        user=parsed.username,
+        password=parsed.password,
+        host=parsed.hostname,
+        port=parsed.port or 5432,
+        database=parsed.path.lstrip("/"),
+    )
     return conn
 
 
@@ -654,7 +661,8 @@ def login():
     if request.method == "GET":
         if current_user_id():
             return redirect(url_for("index"))
-        return render_template("login.html", mode="login", error=None)
+        mode = request.args.get("mode", "login")
+        return render_template("login.html", mode=mode, error=None)
 
     mode = request.form.get("mode", "login")
     username = request.form.get("username", "").strip()
@@ -664,7 +672,7 @@ def login():
         return render_template("login.html", mode=mode, error="Введите логин и пароль")
 
     conn = get_db()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur = conn.cursor()
 
     if mode == "register":
         cur.execute("SELECT id FROM users WHERE username = %s", (username,))
@@ -675,7 +683,7 @@ def login():
         pw_hash = generate_password_hash(password)
         cur.execute("INSERT INTO users (username, password_hash) VALUES (%s, %s) RETURNING id",
                     (username, pw_hash))
-        user_id = cur.fetchone()["id"]
+        user_id = cur.fetchone()[0]
         conn.commit()
         cur.close()
         conn.close()
@@ -683,15 +691,14 @@ def login():
         session["username"] = username
         return redirect(url_for("index"))
 
-    # login
-    cur.execute("SELECT * FROM users WHERE username = %s", (username,))
-    user = cur.fetchone()
+    cur.execute("SELECT id, password_hash FROM users WHERE username = %s", (username,))
+    row = cur.fetchone()
     cur.close()
     conn.close()
-    if not user or not check_password_hash(user["password_hash"], password):
+    if not row or not check_password_hash(row[1], password):
         return render_template("login.html", mode="login", error="Неверный логин или пароль")
-    session["user_id"] = user["id"]
-    session["username"] = user["username"]
+    session["user_id"] = row[0]
+    session["username"] = username
     return redirect(url_for("index"))
 
 
@@ -716,9 +723,10 @@ def index():
 def get_tasks():
     user_id = current_user_id()
     conn = get_db()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur = conn.cursor()
     cur.execute(
-        "SELECT * FROM tasks WHERE user_id = %s ORDER BY done ASC, deadline IS NULL, deadline, importance DESC",
+        "SELECT id, title, deadline, duration_hours, importance, continuous, parsed_by, done "
+        "FROM tasks WHERE user_id = %s ORDER BY done ASC, deadline IS NULL, deadline, importance DESC",
         (user_id,)
     )
     rows = cur.fetchall()
@@ -726,9 +734,16 @@ def get_tasks():
     conn.close()
     result = []
     for r in rows:
-        item = dict(r)
-        item["continuous"] = bool(item["continuous"])
-        item["done"] = bool(item["done"])
+        item = {
+            "id": r[0],
+            "title": r[1],
+            "deadline": r[2],
+            "duration_hours": r[3],
+            "importance": r[4],
+            "continuous": bool(r[5]),
+            "parsed_by": r[6],
+            "done": bool(r[7]),
+        }
         item["importance_label"] = importance_label(item["importance"])
         item["deadline_status"] = deadline_status(item)
         result.append(item)
@@ -824,19 +839,25 @@ def toggle_done(task_id):
 def get_busy():
     user_id = current_user_id()
     conn = get_db()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-    cur.execute("SELECT * FROM busy_slots WHERE user_id = %s", (user_id,))
+    cur = conn.cursor()
+    cur.execute("SELECT id, days, start, end, title FROM busy_slots WHERE user_id = %s", (user_id,))
     rows = cur.fetchall()
     cur.close()
     conn.close()
     result = []
     for r in rows:
-        item = dict(r)
+        days_val = r[1]
         try:
-            item["days"] = json.loads(item["days"])
+            days_val = json.loads(days_val)
         except Exception:
-            item["days"] = []
-        result.append(item)
+            days_val = []
+        result.append({
+            "id": r[0],
+            "days": days_val,
+            "start": r[2],
+            "end": r[3],
+            "title": r[4],
+        })
     return jsonify(result)
 
 
@@ -932,22 +953,26 @@ def parse_busy_and_add():
 def get_schedule():
     user_id = current_user_id()
     conn = get_db()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-    cur.execute("SELECT * FROM schedule WHERE user_id = %s ORDER BY date, start", (user_id,))
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT date, start, end, task_id, title, importance, importance_label "
+        "FROM schedule WHERE user_id = %s ORDER BY date, start",
+        (user_id,)
+    )
     rows = cur.fetchall()
     cur.close()
     conn.close()
 
     grouped = {}
     for r in rows:
-        item = dict(r)
-        grouped.setdefault(item["date"], []).append({
-            "task_id": item["task_id"],
-            "title": item["title"],
-            "start": item["start"],
-            "end": item["end"],
-            "importance": item["importance"],
-            "importance_label": item["importance_label"],
+        date, start, end, task_id, title, imp, imp_label = r
+        grouped.setdefault(date, []).append({
+            "task_id": task_id,
+            "title": title,
+            "start": start,
+            "end": end,
+            "importance": imp,
+            "importance_label": imp_label,
         })
 
     schedule = [{"date": d, "tasks": grouped[d]} for d in sorted(grouped)]
@@ -962,23 +987,27 @@ def build_and_save_schedule():
     horizon = int(data.get("horizon") or 14)
 
     conn = get_db()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-    cur.execute("SELECT * FROM tasks WHERE user_id = %s AND done = 0", (user_id,))
+    cur = conn.cursor()
+    cur.execute("SELECT id, title, deadline, duration_hours, importance, continuous, parsed_by "
+                "FROM tasks WHERE user_id = %s AND done = 0", (user_id,))
     task_rows = cur.fetchall()
-    cur.execute("SELECT * FROM busy_slots WHERE user_id = %s", (user_id,))
+    cur.execute("SELECT days, start, end, title FROM busy_slots WHERE user_id = %s", (user_id,))
     busy_rows = cur.fetchall()
 
-    tasks_list = [dict(r) for r in task_rows]
-    for t in tasks_list:
-        t["continuous"] = bool(t["continuous"])
+    tasks_list = []
+    for r in task_rows:
+        tasks_list.append({
+            "id": r[0], "title": r[1], "deadline": r[2],
+            "duration_hours": r[3], "importance": r[4],
+            "continuous": bool(r[5]), "parsed_by": r[6],
+        })
     busy_list = []
     for r in busy_rows:
-        item = dict(r)
         try:
-            item["days"] = json.loads(item["days"])
+            days_val = json.loads(r[0])
         except Exception:
-            item["days"] = []
-        busy_list.append(item)
+            days_val = []
+        busy_list.append({"days": days_val, "start": r[1], "end": r[2], "title": r[3]})
 
     result = build_schedule_random(tasks_list, busy_list, horizon_days=horizon)
 
@@ -1007,16 +1036,20 @@ def add_to_schedule():
     horizon = int(data.get("horizon") or 14)
 
     conn = get_db()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-    cur.execute("SELECT * FROM tasks WHERE user_id = %s AND done = 0", (user_id,))
+    cur = conn.cursor()
+    cur.execute("SELECT id, title, deadline, duration_hours, importance, continuous, parsed_by "
+                "FROM tasks WHERE user_id = %s AND done = 0", (user_id,))
     all_tasks = cur.fetchall()
     cur.execute("SELECT DISTINCT task_id FROM schedule WHERE user_id = %s", (user_id,))
-    scheduled_ids = {r["task_id"] for r in cur.fetchall()}
+    scheduled_ids = {r[0] for r in cur.fetchall()}
 
     new_tasks = []
     for r in all_tasks:
-        item = dict(r)
-        item["continuous"] = bool(item["continuous"])
+        item = {
+            "id": r[0], "title": r[1], "deadline": r[2],
+            "duration_hours": r[3], "importance": r[4],
+            "continuous": bool(r[5]), "parsed_by": r[6],
+        }
         if item["id"] not in scheduled_ids:
             new_tasks.append(item)
 
@@ -1025,19 +1058,18 @@ def add_to_schedule():
         conn.close()
         return jsonify({"schedule": [], "warnings": [], "added": 0})
 
-    cur.execute("SELECT * FROM busy_slots WHERE user_id = %s", (user_id,))
+    cur.execute("SELECT days, start, end, title FROM busy_slots WHERE user_id = %s", (user_id,))
     busy_rows = cur.fetchall()
     busy_list = []
     for r in busy_rows:
-        item = dict(r)
         try:
-            item["days"] = json.loads(item["days"])
+            days_val = json.loads(r[0])
         except Exception:
-            item["days"] = []
-        busy_list.append(item)
+            days_val = []
+        busy_list.append({"days": days_val, "start": r[1], "end": r[2], "title": r[3]})
 
-    cur.execute("SELECT * FROM schedule WHERE user_id = %s", (user_id,))
-    existing = [{"date": r["date"], "start": r["start"], "end": r["end"]} for r in cur.fetchall()]
+    cur.execute("SELECT date, start, end FROM schedule WHERE user_id = %s", (user_id,))
+    existing = [{"date": r[0], "start": r[1], "end": r[2]} for r in cur.fetchall()]
 
     result = build_schedule_random(new_tasks, busy_list, horizon_days=horizon, existing_schedule=existing)
 
