@@ -34,6 +34,9 @@ TASK_PROMPT = """Ты — помощник, который извлекает п
   "continuous": true/false
 }}
 Сегодня {today}.
+deadline должен быть строго в формате YYYY-MM-DD без времени (например "2026-12-28").
+Если пользователь пишет "в понедельник", вычисли БЛИЖАЙШИЙ будущий понедельник относительно сегодня.
+Если пользователь пишет "в следующий понедельник" — это понедельник следующей недели (не сегодня, если сегодня понедельник).
 importance: 1 — необязательно, 2 — низкий, 3 — средний, 4 — выше среднего, 5 — высокий.
 continuous = true, если задачу нельзя делить на части.
 Текст задачи: {text}
@@ -138,7 +141,11 @@ def parse_task_llm(text: str):
     try:
         deadline = data.get("deadline")
         if deadline:
-            datetime.fromisoformat(deadline)
+            # LLM может вернуть "2026-01-28T23:00:00" — берём только дату
+            deadline = str(deadline)[:10]
+            datetime.fromisoformat(deadline)  # проверка формата YYYY-MM-DD
+        else:
+            deadline = None
         importance = max(1, min(5, int(data.get("importance") or 3)))
         return {
             "title": str(data.get("title") or text).strip(),
@@ -524,4 +531,51 @@ def add_busy():
     return jsonify(slot), 201
 
 
-@app.route("/api/busy/<int:
+@app.route("/api/busy/<int:slot_id>", methods=["DELETE"])
+def delete_busy(slot_id):
+    global busy_slots
+    busy_slots = [s for s in busy_slots if s["id"] != slot_id]
+    return jsonify({"ok": True})
+
+
+@app.route("/api/busy/parse", methods=["POST"])
+def parse_busy():
+    text = (request.get_json() or {}).get("text", "").strip()
+    if not text:
+        return jsonify({"error": "Пустой текст"}), 400
+    slots = parse_busy_llm(text) or parse_busy_rules(text)
+    for s in slots:
+        s.setdefault("title", "Занято")
+    return jsonify(slots)
+
+
+@app.route("/api/busy/parse_add", methods=["POST"])
+def parse_busy_and_add():
+    global next_slot_id
+    text = (request.get_json() or {}).get("text", "").strip()
+    if not text:
+        return jsonify({"error": "Пустой текст"}), 400
+    parsed = parse_busy_llm(text) or parse_busy_rules(text)
+    added = []
+    for s in parsed:
+        slot = {
+            "id": next_slot_id,
+            "days": s["days"],
+            "start": s["start"],
+            "end": s["end"],
+            "title": s.get("title") or "Занято",
+        }
+        next_slot_id += 1
+        busy_slots.append(slot)
+        added.append(slot)
+    return jsonify(added), 201
+
+
+@app.route("/api/schedule", methods=["GET"])
+def get_schedule():
+    horizon = int(request.args.get("horizon", 14))
+    return jsonify(build_schedule(tasks, busy_slots, horizon_days=horizon))
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
