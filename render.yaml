@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: planer-ii
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    envVars:
+      - key: LLM_PROVIDER
+        value: gigachat
+      - key: GIGACHAT_CLIENT_ID
+        value: 01a2b74c-96a8-7aa0-bd64-bf4872e519f7
+      - key: GIGACHAT_SCOPE
+        value: GIGACHAT_API_PERS
+      - key: GIGACHAT_CLIENT_SECRET
+        sync: false
