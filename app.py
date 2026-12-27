@@ -1,28 +1,27 @@
-from flask import Flask, render_template, request, jsonify, session
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from datetime import datetime, timedelta
+from werkzeug.security import generate_password_hash, check_password_hash
 import re
 import os
 import json
-import uuid
 import random
-import sqlite3
+import psycopg2
+from psycopg2.extras import RealDictCursor
 import requests
 import time
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# --- Часовой пояс (для Render/UTC → МСК) ---
+# --- Часовой пояс (Render/UTC → МСК) ---
 os.environ["TZ"] = "Europe/Moscow"
 try:
     time.tzset()
 except AttributeError:
-    pass  # на Windows tzset нет
+    pass
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY", "change-me-in-prod-please")
-
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "planner.db")
 
 AVAILABLE_WINDOW = {"start": "07:00", "end": "23:00"}
 
@@ -30,12 +29,14 @@ _gigachat_token = {"value": None, "expires": None}
 
 
 # ============================================================
-# База данных
+# База данных (Postgres)
 # ============================================================
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL не задан")
+    conn = psycopg2.connect(database_url)
     return conn
 
 
@@ -43,9 +44,17 @@ def init_db():
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT NOW()
+        )
+    """)
+    cur.execute("""
         CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             title TEXT NOT NULL,
             deadline TEXT,
             duration_hours REAL NOT NULL,
@@ -57,8 +66,8 @@ def init_db():
     """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS busy_slots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             days TEXT NOT NULL,
             start TEXT NOT NULL,
             end TEXT NOT NULL,
@@ -67,8 +76,8 @@ def init_db():
     """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS schedule (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             date TEXT NOT NULL,
             start TEXT NOT NULL,
             end TEXT NOT NULL,
@@ -79,16 +88,15 @@ def init_db():
         )
     """)
     conn.commit()
+    cur.close()
     conn.close()
 
 
 init_db()
 
 
-def ensure_user():
-    if "user_id" not in session:
-        session["user_id"] = str(uuid.uuid4())
-    return session["user_id"]
+def current_user_id():
+    return session.get("user_id")
 
 
 # ============================================================
@@ -419,7 +427,7 @@ def compute_priority(task: dict) -> float:
 
 
 # ============================================================
-# Свободные окна и расписание (рандомное)
+# Свободные окна и расписание
 # ============================================================
 
 def hhmm_to_min(s: str) -> int:
@@ -458,11 +466,6 @@ def free_windows_for_date(date_obj, busy_list: list, window=AVAILABLE_WINDOW):
 
 def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int = 14,
                           existing_schedule: list = None):
-    """
-    Рандомно раскладывает задачи по свободным окнам.
-    existing_schedule: список занятых слотов [{"date": "YYYY-MM-DD", "start": "HH:MM", "end": "HH:MM"}]
-    (используется при «добавить в расписание»).
-    """
     if existing_schedule is None:
         existing_schedule = []
 
@@ -470,21 +473,17 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
     today = now.date()
     now_minutes = now.hour * 60 + now.minute + 10
 
-    # Занятые слоты из existing_schedule
     occupied = {}
     for slot in existing_schedule:
         d = datetime.fromisoformat(slot["date"]).date()
         occupied.setdefault(d, []).append((hhmm_to_min(slot["start"]), hhmm_to_min(slot["end"])))
 
-    # Задачи: сначала более приоритетные (но раскладываем рандомно среди окон)
     sorted_tasks = sorted(tasks_list, key=compute_priority, reverse=True)
 
-    # Готовим доступные окна по дням
     windows_by_date = {}
     for offset in range(horizon_days):
         d = today + timedelta(days=offset)
         wins = free_windows_for_date(d, busy_list)
-        # вычитаем уже занятое (existing_schedule)
         if d in occupied:
             occ = sorted(occupied[d])
             new_wins = []
@@ -501,7 +500,6 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
                 if cur < b:
                     new_wins.append((cur, b))
             wins = new_wins
-        # для сегодняшнего дня обрезаем прошедшее
         if d == today:
             new_wins = []
             for a, b in wins:
@@ -512,7 +510,6 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
         windows_by_date[d] = wins
 
     schedule_days = {d: {"tasks": []} for d in windows_by_date}
-    # копии окон как изменяемые списки
     remaining_by_date = {d: [list(w) for w in windows_by_date[d]] for d in windows_by_date}
 
     warnings = []
@@ -527,7 +524,6 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
         if deadline < today:
             deadline = today
 
-        # Собираем все возможные окна (день, индекс_окна) до дедлайна
         candidate_windows = []
         for d in range(horizon_days):
             date = today + timedelta(days=d)
@@ -557,14 +553,12 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
             continue
 
         if task.get("continuous"):
-            # ставим целиком в случайное подходящее окно
             random.shuffle(candidate_windows)
             placed = False
             for date, idx in candidate_windows:
                 w = remaining_by_date[date][idx]
                 free_len = w[1] - w[0]
                 if free_len >= remaining_min:
-                    # случайное смещение внутри окна
                     max_offset = free_len - remaining_min
                     offset = random.randint(0, max_offset) if max_offset > 0 else 0
                     start = w[0] + offset
@@ -575,9 +569,6 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
                         "importance": task["importance"],
                         "importance_label": importance_label(task["importance"]),
                     })
-                    # обновляем окно: вычитаем занятый интервал
-                    w[0] = w[0]  # left part
-                    # перестраиваем окно (простое удаление использованного интервала)
                     new_w = []
                     if start > w[0]:
                         new_w.append((w[0], start))
@@ -595,9 +586,7 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
                     "message": f"«{task['title']}» не помещается до дедлайна (непрерывная)",
                 })
         else:
-            # делим по случайным окнам
             random.shuffle(candidate_windows)
-            # проходим по окнам, пока не разместим всю задачу
             for date, idx in candidate_windows:
                 if remaining_min <= 0:
                     break
@@ -619,7 +608,6 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
                     "importance_label": importance_label(task["importance"]),
                 })
                 remaining_min -= take
-                # обновляем окно
                 new_w = []
                 if start > w[0]:
                     new_w.append((w[0], start))
@@ -646,23 +634,95 @@ def build_schedule_random(tasks_list: list, busy_list: list, horizon_days: int =
 
 
 # ============================================================
-# Маршруты
+# Авторизация
+# ============================================================
+
+def login_required(f):
+    from functools import wraps
+
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not current_user_id():
+            return redirect(url_for("login"))
+        return f(*args, **kwargs)
+
+    return wrapper
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "GET":
+        if current_user_id():
+            return redirect(url_for("index"))
+        return render_template("login.html", mode="login", error=None)
+
+    mode = request.form.get("mode", "login")
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+
+    if not username or not password:
+        return render_template("login.html", mode=mode, error="Введите логин и пароль")
+
+    conn = get_db()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+
+    if mode == "register":
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        if cur.fetchone():
+            cur.close()
+            conn.close()
+            return render_template("login.html", mode="register", error="Такой логин уже занят")
+        pw_hash = generate_password_hash(password)
+        cur.execute("INSERT INTO users (username, password_hash) VALUES (%s, %s) RETURNING id",
+                    (username, pw_hash))
+        user_id = cur.fetchone()["id"]
+        conn.commit()
+        cur.close()
+        conn.close()
+        session["user_id"] = user_id
+        session["username"] = username
+        return redirect(url_for("index"))
+
+    # login
+    cur.execute("SELECT * FROM users WHERE username = %s", (username,))
+    user = cur.fetchone()
+    cur.close()
+    conn.close()
+    if not user or not check_password_hash(user["password_hash"], password):
+        return render_template("login.html", mode="login", error="Неверный логин или пароль")
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    return redirect(url_for("index"))
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+# ============================================================
+# Маршруты (основные)
 # ============================================================
 
 @app.route("/")
+@login_required
 def index():
-    ensure_user()
-    return render_template("index.html")
+    return render_template("index.html", username=session.get("username"))
 
 
 @app.route("/api/tasks", methods=["GET"])
+@login_required
 def get_tasks():
-    user_id = ensure_user()
+    user_id = current_user_id()
     conn = get_db()
-    rows = conn.execute(
-        "SELECT * FROM tasks WHERE user_id = ? ORDER BY done ASC, deadline IS NULL, deadline, importance DESC",
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute(
+        "SELECT * FROM tasks WHERE user_id = %s ORDER BY done ASC, deadline IS NULL, deadline, importance DESC",
         (user_id,)
-    ).fetchall()
+    )
+    rows = cur.fetchall()
+    cur.close()
     conn.close()
     result = []
     for r in rows:
@@ -676,8 +736,9 @@ def get_tasks():
 
 
 @app.route("/api/tasks", methods=["POST"])
+@login_required
 def add_task():
-    user_id = ensure_user()
+    user_id = current_user_id()
     data = request.get_json()
     text = data.get("text", "").strip()
     if not text:
@@ -704,11 +765,12 @@ def add_task():
     cur = conn.cursor()
     cur.execute(
         "INSERT INTO tasks (user_id, title, deadline, duration_hours, importance, continuous, parsed_by) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
         (user_id, parsed["title"], deadline, duration, importance, int(continuous), parsed.get("source", "rules"))
     )
+    task_id = cur.fetchone()[0]
     conn.commit()
-    task_id = cur.lastrowid
+    cur.close()
     conn.close()
 
     task = {
@@ -727,36 +789,45 @@ def add_task():
 
 
 @app.route("/api/tasks/<int:task_id>", methods=["DELETE"])
+@login_required
 def delete_task(task_id):
-    user_id = ensure_user()
+    user_id = current_user_id()
     conn = get_db()
-    conn.execute("DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id))
-    conn.execute("DELETE FROM schedule WHERE task_id = ? AND user_id = ?", (task_id, user_id))
+    cur = conn.cursor()
+    cur.execute("DELETE FROM tasks WHERE id = %s AND user_id = %s", (task_id, user_id))
+    cur.execute("DELETE FROM schedule WHERE task_id = %s AND user_id = %s", (task_id, user_id))
     conn.commit()
+    cur.close()
     conn.close()
     return jsonify({"ok": True})
 
 
 @app.route("/api/tasks/<int:task_id>/done", methods=["POST"])
+@login_required
 def toggle_done(task_id):
-    user_id = ensure_user()
+    user_id = current_user_id()
     data = request.get_json() or {}
     done = 1 if data.get("done") else 0
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("UPDATE tasks SET done = ? WHERE id = ? AND user_id = ?", (done, task_id, user_id))
+    cur.execute("UPDATE tasks SET done = %s WHERE id = %s AND user_id = %s", (done, task_id, user_id))
     if done:
-        cur.execute("DELETE FROM schedule WHERE task_id = ? AND user_id = ?", (task_id, user_id))
+        cur.execute("DELETE FROM schedule WHERE task_id = %s AND user_id = %s", (task_id, user_id))
     conn.commit()
+    cur.close()
     conn.close()
     return jsonify({"ok": True})
 
 
 @app.route("/api/busy", methods=["GET"])
+@login_required
 def get_busy():
-    user_id = ensure_user()
+    user_id = current_user_id()
     conn = get_db()
-    rows = conn.execute("SELECT * FROM busy_slots WHERE user_id = ?", (user_id,)).fetchall()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute("SELECT * FROM busy_slots WHERE user_id = %s", (user_id,))
+    rows = cur.fetchall()
+    cur.close()
     conn.close()
     result = []
     for r in rows:
@@ -770,8 +841,9 @@ def get_busy():
 
 
 @app.route("/api/busy", methods=["POST"])
+@login_required
 def add_busy():
-    user_id = ensure_user()
+    user_id = current_user_id()
     data = request.get_json()
     days = data.get("days") or []
     if not days or not data.get("start") or not data.get("end"):
@@ -779,11 +851,12 @@ def add_busy():
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (%s, %s, %s, %s, %s) RETURNING id",
         (user_id, json.dumps([int(d) for d in days]), data["start"], data["end"], data.get("title") or "Занято")
     )
+    slot_id = cur.fetchone()[0]
     conn.commit()
-    slot_id = cur.lastrowid
+    cur.close()
     conn.close()
     slot = {
         "id": slot_id,
@@ -796,16 +869,20 @@ def add_busy():
 
 
 @app.route("/api/busy/<int:slot_id>", methods=["DELETE"])
+@login_required
 def delete_busy(slot_id):
-    user_id = ensure_user()
+    user_id = current_user_id()
     conn = get_db()
-    conn.execute("DELETE FROM busy_slots WHERE id = ? AND user_id = ?", (slot_id, user_id))
+    cur = conn.cursor()
+    cur.execute("DELETE FROM busy_slots WHERE id = %s AND user_id = %s", (slot_id, user_id))
     conn.commit()
+    cur.close()
     conn.close()
     return jsonify({"ok": True})
 
 
 @app.route("/api/busy/parse", methods=["POST"])
+@login_required
 def parse_busy():
     text = (request.get_json() or {}).get("text", "").strip()
     if not text:
@@ -817,8 +894,9 @@ def parse_busy():
 
 
 @app.route("/api/busy/parse_add", methods=["POST"])
+@login_required
 def parse_busy_and_add():
-    user_id = ensure_user()
+    user_id = current_user_id()
     text = (request.get_json() or {}).get("text", "").strip()
     if not text:
         return jsonify({"error": "Пустой текст"}), 400
@@ -829,17 +907,18 @@ def parse_busy_and_add():
     for s in parsed:
         title = s.get("title") or "Занято"
         cur.execute(
-            "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO busy_slots (user_id, days, start, end, title) VALUES (%s, %s, %s, %s, %s) RETURNING id",
             (user_id, json.dumps(s["days"]), s["start"], s["end"], title)
         )
         added.append({
-            "id": cur.lastrowid,
+            "id": cur.fetchone()[0],
             "days": s["days"],
             "start": s["start"],
             "end": s["end"],
             "title": title,
         })
     conn.commit()
+    cur.close()
     conn.close()
     return jsonify(added), 201
 
@@ -849,13 +928,14 @@ def parse_busy_and_add():
 # ============================================================
 
 @app.route("/api/schedule", methods=["GET"])
+@login_required
 def get_schedule():
-    user_id = ensure_user()
+    user_id = current_user_id()
     conn = get_db()
-    rows = conn.execute(
-        "SELECT * FROM schedule WHERE user_id = ? ORDER BY date, start",
-        (user_id,)
-    ).fetchall()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute("SELECT * FROM schedule WHERE user_id = %s ORDER BY date, start", (user_id,))
+    rows = cur.fetchall()
+    cur.close()
     conn.close()
 
     grouped = {}
@@ -875,15 +955,18 @@ def get_schedule():
 
 
 @app.route("/api/schedule/build", methods=["POST"])
+@login_required
 def build_and_save_schedule():
-    """Полный пересчёт (удаляет старое расписание, строит заново рандомно)."""
-    user_id = ensure_user()
+    user_id = current_user_id()
     data = request.get_json() or {}
     horizon = int(data.get("horizon") or 14)
 
     conn = get_db()
-    task_rows = conn.execute("SELECT * FROM tasks WHERE user_id = ? AND done = 0", (user_id,)).fetchall()
-    busy_rows = conn.execute("SELECT * FROM busy_slots WHERE user_id = ?", (user_id,)).fetchall()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute("SELECT * FROM tasks WHERE user_id = %s AND done = 0", (user_id,))
+    task_rows = cur.fetchall()
+    cur.execute("SELECT * FROM busy_slots WHERE user_id = %s", (user_id,))
+    busy_rows = cur.fetchall()
 
     tasks_list = [dict(r) for r in task_rows]
     for t in tasks_list:
@@ -899,33 +982,36 @@ def build_and_save_schedule():
 
     result = build_schedule_random(tasks_list, busy_list, horizon_days=horizon)
 
-    conn.execute("DELETE FROM schedule WHERE user_id = ?", (user_id,))
-    cur = conn.cursor()
+    cur2 = conn.cursor()
+    cur2.execute("DELETE FROM schedule WHERE user_id = %s", (user_id,))
     for day in result["schedule"]:
         for t in day["tasks"]:
-            cur.execute(
+            cur2.execute(
                 "INSERT INTO schedule (user_id, date, start, end, task_id, title, importance, importance_label) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 (user_id, day["date"], t["start"], t["end"], t["task_id"], t["title"],
                  t["importance"], t["importance_label"])
             )
     conn.commit()
+    cur.close()
+    cur2.close()
     conn.close()
     return jsonify(result)
 
 
 @app.route("/api/schedule/add", methods=["POST"])
+@login_required
 def add_to_schedule():
-    """Добавляет в расписание только новые задачи (которых в расписании ещё нет)."""
-    user_id = ensure_user()
+    user_id = current_user_id()
     data = request.get_json() or {}
     horizon = int(data.get("horizon") or 14)
 
     conn = get_db()
-    # все активные задачи
-    all_tasks = conn.execute("SELECT * FROM tasks WHERE user_id = ? AND done = 0", (user_id,)).fetchall()
-    # задачи, уже присутствующие в расписании
-    scheduled_ids = {r[0] for r in conn.execute("SELECT DISTINCT task_id FROM schedule WHERE user_id = ?", (user_id,)).fetchall()}
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute("SELECT * FROM tasks WHERE user_id = %s AND done = 0", (user_id,))
+    all_tasks = cur.fetchall()
+    cur.execute("SELECT DISTINCT task_id FROM schedule WHERE user_id = %s", (user_id,))
+    scheduled_ids = {r["task_id"] for r in cur.fetchall()}
 
     new_tasks = []
     for r in all_tasks:
@@ -935,10 +1021,12 @@ def add_to_schedule():
             new_tasks.append(item)
 
     if not new_tasks:
+        cur.close()
         conn.close()
         return jsonify({"schedule": [], "warnings": [], "added": 0})
 
-    busy_rows = conn.execute("SELECT * FROM busy_slots WHERE user_id = ?", (user_id,)).fetchall()
+    cur.execute("SELECT * FROM busy_slots WHERE user_id = %s", (user_id,))
+    busy_rows = cur.fetchall()
     busy_list = []
     for r in busy_rows:
         item = dict(r)
@@ -948,23 +1036,23 @@ def add_to_schedule():
             item["days"] = []
         busy_list.append(item)
 
-    # существующее расписание → как occupied
-    existing = []
-    for r in conn.execute("SELECT * FROM schedule WHERE user_id = ?", (user_id,)).fetchall():
-        existing.append({"date": r["date"], "start": r["start"], "end": r["end"]})
+    cur.execute("SELECT * FROM schedule WHERE user_id = %s", (user_id,))
+    existing = [{"date": r["date"], "start": r["start"], "end": r["end"]} for r in cur.fetchall()]
 
     result = build_schedule_random(new_tasks, busy_list, horizon_days=horizon, existing_schedule=existing)
 
-    cur = conn.cursor()
+    cur2 = conn.cursor()
     for day in result["schedule"]:
         for t in day["tasks"]:
-            cur.execute(
+            cur2.execute(
                 "INSERT INTO schedule (user_id, date, start, end, task_id, title, importance, importance_label) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 (user_id, day["date"], t["start"], t["end"], t["task_id"], t["title"],
                  t["importance"], t["importance_label"])
             )
     conn.commit()
+    cur.close()
+    cur2.close()
     conn.close()
     return jsonify({"schedule": result["schedule"], "warnings": result["warnings"], "added": len(new_tasks)})
 
