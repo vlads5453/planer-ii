@@ -1,3 +1,8 @@
+import os
+os.environ["TZ"] = "Europe/Moscow"
+import time
+time.tzset()
+
 from flask import Flask, render_template, request, jsonify, session
 from datetime import datetime, timedelta
 import re
