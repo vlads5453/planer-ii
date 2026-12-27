@@ -35,6 +35,8 @@ ul { padding-left: 0; list-style: none; margin: 4px 0 12px; }
     background: #f8fafc;
 }
 .task-item.soon { background: #fff7ed; }
+.task-item.done { background: #f1f5f9; opacity: 0.7; }
+.task-item.done .task-title { text-decoration: line-through; }
 .task-title { font-weight: 600; }
 .task-meta { color: #64748b; font-size: 13px; margin-left: 6px; }
 
@@ -43,6 +45,7 @@ ul { padding-left: 0; list-style: none; margin: 4px 0 12px; }
     padding: 8px 0 4px; border-bottom: 2px solid #e2e8f0; margin-top: 12px;
 }
 .day-header.no-deadline { color: #64748b; }
+.day-header.done { color: #64748b; }
 
 .badge {
     display: inline-block; padding: 2px 8px; border-radius: 999px;
@@ -63,15 +66,6 @@ ul { padding-left: 0; list-style: none; margin: 4px 0 12px; }
 }
 .btn-delete:hover { background: #cbd5e1; }
 
-.day { margin-bottom: 12px; }
+.done-check { vertical-align: middle; }
 
-.warning-box {
-    background: #fef2f2;
-    border-left: 4px solid #dc2626;
-    color: #7f1d1d;
-    padding: 10px 14px;
-    border-radius: 8px;
-    margin-bottom: 12px;
-    font-size: 14px;
-}
-.warning-box ul { margin: 6px 0 0 16px; padding: 0; list-style: disc; }
+.day { margin-bottom: 12px; }
