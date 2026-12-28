@@ -170,7 +170,7 @@ def _get_gigachat_token():
         raise RuntimeError("GIGACHAT_CLIENT_SECRET не задан")
 
     resp = requests.post(
-        "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+    "https://api.giga.chat/v1/chat/completions",
         headers={
             "Authorization": f"Basic {auth_key}",
             "Content-Type": "application/x-www-form-urlencoded",
