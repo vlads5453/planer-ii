@@ -157,6 +157,8 @@ BUSY_PROMPT = """Ты — помощник, который извлекает и
 # GigaChat
 # ============================================================
 
+import uuid  # в начале файла
+
 def _get_gigachat_token():
     global _gigachat_token
     now = datetime.now()
@@ -170,12 +172,12 @@ def _get_gigachat_token():
         raise RuntimeError("GIGACHAT_CLIENT_SECRET не задан")
 
     resp = requests.post(
-    "https://api.giga.chat/v1/chat/completions",
+        "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",   # ← OAuth
         headers={
             "Authorization": f"Basic {auth_key}",
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
-            "RqUID": "6f0b1291-6f5b-4b6c-9d8f-1b2c3d4e5f6a",
+            "RqUID": str(uuid.uuid4()),                        # ← уникальный
         },
         data={"scope": scope},
         timeout=30,
@@ -192,7 +194,7 @@ def _get_gigachat_token():
 def _call_gigachat(prompt: str) -> str:
     token = _get_gigachat_token()
     resp = requests.post(
-        "https://gigachat.devices.sberbank.ru/api/v1/chat/completions",
+        "https://api.giga.chat/v1/chat/completions",
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
